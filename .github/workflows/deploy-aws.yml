@@ -1,0 +1,73 @@
+name: deploy-aws
+
+# Manual on purpose: run it from the Actions tab (branch main) to put the current commit on AWS Lambda.
+# It authenticates with OpenID Connect, so no AWS access keys are stored in GitHub. Setup: docs/aws-deploy.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # lets the job ask GitHub for the OIDC token that AWS exchanges for temporary credentials
+
+concurrency:
+  group: deploy-aws
+  cancel-in-progress: false
+
+env:
+  ECR_REPOSITORY: fastapi-aws-lambda
+  STACK_NAME: fastapi-aws-lambda-service
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the repository variables
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          for v in AWS_ROLE_ARN AWS_REGION; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Repository variable $v is not set (see docs/aws-deploy.md, step 4)"
+              exit 1
+            fi
+          done
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push the image for this commit
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          IMAGE="${REGISTRY}/${ECR_REPOSITORY}:${GITHUB_SHA}"
+          # Lambda accepts a single-platform image only: no provenance/SBOM attestations, no manifest list.
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            -f deploy/aws/Dockerfile --build-arg GIT_SHA="${GITHUB_SHA}" -t "${IMAGE}" --push .
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Deploy the Lambda stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "${STACK_NAME}" \
+            --template-file deploy/aws/service.yaml \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides ImageUri="${IMAGE}" GitSha="${GITHUB_SHA}" \
+            --no-fail-on-empty-changeset
+
+      - name: Read the function URL
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='FunctionUrl'].OutputValue" --output text)
+          echo "SERVICE_URL=${URL}" >> "$GITHUB_ENV"
+          echo "Service: ${URL}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait until this commit is live and healthy
+        run: python3 scripts/smoke_test.py "${SERVICE_URL}" --sha "${GITHUB_SHA}" --timeout 300 --interval 5

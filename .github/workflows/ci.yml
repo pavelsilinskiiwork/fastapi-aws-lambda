@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest --cov=main --cov=scripts --cov-report=term-missing --cov-fail-under=90
+
+  aws-templates:
+    # Everything about the AWS deployment that can be checked without an AWS account.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install cfn-lint
+      - run: cfn-lint deploy/aws/bootstrap.yaml deploy/aws/service.yaml
+      - run: docker build -f deploy/aws/Dockerfile --build-arg GIT_SHA=${{ github.sha }} -t service-lambda:ci .
+      - run: docker run -d --name svc-lambda -p 8080:8080 service-lambda:ci
+      - name: Smoke test the Lambda image
+        run: python3 scripts/smoke_test.py http://localhost:8080 --sha "${{ github.sha }}" --timeout 60 --interval 2
+      - name: Container logs
+        if: failure()
+        run: docker logs svc-lambda
